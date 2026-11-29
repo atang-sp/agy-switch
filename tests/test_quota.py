@@ -33,19 +33,40 @@ class QuotaTests(unittest.TestCase):
     def test_expired_token_refresh_does_not_change_credentials(self):
         self.payload["token"]["expiry"] = "2000-01-01T00:00:00Z"
         original = copy.deepcopy(self.payload)
-        with patch.object(app, "post_json", side_effect=[{"access_token": "new"}, self.response]) as post:
+        with patch.object(app, "post_json", side_effect=[{"access_token": "new"}, self.response, {}]) as post:
             self.assertEqual(app.fetch_quota(self.payload), self.response)
-        self.assertEqual(post.call_args.args[2]["Authorization"], "Bearer new")
+        self.assertEqual(post.call_args_list[1].args[2]["Authorization"], "Bearer new")
         self.assertEqual(self.payload, original)
 
     def test_unauthorized_refreshes_and_retries_once(self):
         unauthorized = HTTPError(app.QUOTA_URL, 401, "secret response", {}, None)
-        with patch.object(app, "post_json", side_effect=[unauthorized, {"access_token": "new"}, self.response]) as post:
+        with patch.object(app, "post_json", side_effect=[unauthorized, {"access_token": "new"}, self.response, {}]) as post:
             self.assertEqual(app.fetch_quota(self.payload), self.response)
-            self.assertEqual(post.call_count, 3)
+            self.assertEqual(post.call_count, 4)
         with patch.object(app, "post_json", side_effect=[unauthorized, {"access_token": "new"}, unauthorized]) as post:
             self.assertIn("401", app.fetch_quota(self.payload)["error"])
             self.assertEqual(post.call_count, 3)
+
+    def test_supplements_missing_gemini_group_from_buckets_endpoint(self):
+        buckets_response = {
+            "buckets": [
+                {"modelId": "claude-sonnet-4-6", "remainingFraction": 1, "resetTime": "2026-11-29T15:30:00Z"},
+                {"modelId": "gemini-2.5-flash", "remainingFraction": 0.72, "resetTime": "2026-11-29T15:25:00Z"},
+                {"modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.45, "resetTime": "2026-11-29T15:20:00Z"},
+            ]
+        }
+        with patch.object(app, "post_json", side_effect=[self.response, buckets_response]):
+            result = app.fetch_quota(self.payload)
+        self.assertEqual(len(result["groups"]), 2)
+        self.assertEqual(result["groups"][0]["displayName"], "Gemini Models")
+        self.assertEqual(result["groups"][0]["buckets"], [
+            {"window": "5h", "remainingFraction": 0.45, "resetTime": "2026-11-29T15:20:00Z"}
+        ])
+        self.assertEqual(result["groups"][1]["displayName"], "Claude and GPT models")
+
+    def test_buckets_endpoint_error_does_not_discard_summary(self):
+        with patch.object(app, "post_json", side_effect=[self.response, URLError("secret")]):
+            self.assertEqual(app.fetch_quota(self.payload), self.response)
 
     def test_errors_are_safe_and_missing_quota_is_not_zero(self):
         for error in [URLError("secret"), TimeoutError("secret"),

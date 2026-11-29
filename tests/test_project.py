@@ -26,6 +26,16 @@ class ProjectTests(unittest.TestCase):
             with patch.dict(app.os.environ, {"AGY_BIN": str(launcher)}):
                 self.assertEqual(app.agy_binary(), str(real))
 
+    def test_agy_binary_uses_installed_binary_ahead_of_old_launcher_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "agy"
+            old = Path(temp) / "agy-real"
+            binary.write_bytes(b"\x7fELF")
+            old.write_bytes(b"\x7fELF")
+            old.chmod(0o755)
+            with patch.dict(app.os.environ, {"AGY_BIN": str(binary)}):
+                self.assertEqual(app.agy_binary(), str(binary))
+
     def test_git_subdirectories_share_project_root(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "repo"

@@ -16,6 +16,7 @@ import shutil
 import hashlib
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib import request, parse, error
@@ -54,6 +55,7 @@ RESET = "\033[0m"
 # response for these accounts. agy uses the daily host for account quota; do not
 # fall back to a different host and risk displaying misleading data.
 QUOTA_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+QUOTA_BUCKETS_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _OAUTH_CLIENTS = None
 LOCAL_FILE_BACKEND = False
@@ -61,6 +63,15 @@ LOCAL_FILE_BACKEND = False
 
 class QuotaError(Exception):
     pass
+
+
+def configure_linux_session_bus():
+    if sys.platform != "linux" or os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return
+    runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    bus = runtime_dir / "bus"
+    if bus.is_socket():
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={parse.quote(str(bus))}"
 
 
 def detect_environment() -> dict:
@@ -161,10 +172,18 @@ class AdaptiveKeyring(KeyringBackend):
 
     def _active_set(self, password: str):
         if self._ss is not None:
-            try:
-                self._ss.set_password(SERVICE_NAME, ACTIVE_USERNAME, password)
-            except Exception:
-                pass
+            attributes = {"service": SERVICE_NAME, "username": ACTIVE_USERNAME}
+            label = f"Password for '{ACTIVE_USERNAME}' on '{SERVICE_NAME}'"
+            collection = self._ss.get_preferred_collection()
+            with closing(collection.connection):
+                # agy looks up by service and username. Python keyring adds an
+                # application attribute, which can create a second matching item.
+                item = collection.create_item(label, attributes, password, replace=True)
+                duplicates = list(collection.search_items(attributes))
+                for duplicate in duplicates:
+                    if duplicate.item_path != item.item_path:
+                        self._ss.unlock(duplicate)
+                        duplicate.delete()
         for p in (ACTIVE_TOKEN_FILE, STANDALONE_TOKEN_FILE):
             p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd, temp = tempfile.mkstemp(prefix=".credential-", dir=p.parent)
@@ -182,11 +201,13 @@ class AdaptiveKeyring(KeyringBackend):
     def _active_delete(self):
         deleted = False
         if self._ss is not None:
-            try:
-                self._ss.delete_password(SERVICE_NAME, ACTIVE_USERNAME)
-                deleted = True
-            except Exception:
-                pass
+            attributes = {"service": SERVICE_NAME, "username": ACTIVE_USERNAME}
+            collection = self._ss.get_preferred_collection()
+            with closing(collection.connection):
+                for item in list(collection.search_items(attributes)):
+                    self._ss.unlock(item)
+                    item.delete()
+                    deleted = True
         for p in (ACTIVE_TOKEN_FILE, STANDALONE_TOKEN_FILE):
             try:
                 p.unlink()
@@ -295,7 +316,12 @@ def agy_binary():
         path = Path(binary)
         real = path.with_name("agy-real")
         if path.name == "agy" and real.is_file() and os.access(real, os.X_OK):
-            return str(real)
+            try:
+                with path.open("rb") as candidate:
+                    if candidate.read(2) == b"#!":
+                        return str(real)
+            except OSError:
+                pass
     return binary
 
 
@@ -405,6 +431,34 @@ def refresh_quota_token(data):
     raise QuotaError("刷新登录未返回访问凭证，请通过 agy 重新登录")
 
 
+def _valid_fraction(value):
+    return (
+        isinstance(value, (float, int))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0 <= value <= 1
+    )
+
+
+def _pick_group_bucket(buckets, prefixes):
+    matched = [
+        b for b in buckets
+        if isinstance(b, dict) and any((b.get("modelId") or "").startswith(p) for p in prefixes)
+    ]
+    if not matched:
+        return None
+    scored = [b for b in matched if _valid_fraction(b.get("remainingFraction"))]
+    chosen = min(scored, key=lambda b: b["remainingFraction"]) if scored else matched[0]
+    bucket = {"window": "5h"}
+    if "remainingFraction" in chosen:
+        bucket["remainingFraction"] = chosen["remainingFraction"]
+    if chosen.get("resetTime"):
+        bucket["resetTime"] = chosen["resetTime"]
+    if chosen.get("disabled"):
+        bucket["disabled"] = True
+    return bucket
+
+
 def fetch_quota(data):
     """Read each account independently; errors never expose response bodies/tokens."""
     try:
@@ -416,8 +470,8 @@ def fetch_quota(data):
         refreshed = not access or (expiry and expiry <= datetime.now(timezone.utc))
         if refreshed:
             access = refresh_quota_token(data)
-        def query():
-            return post_json(QUOTA_URL, b"{}", {
+        def query(url=QUOTA_URL):
+            return post_json(url, b"{}", {
                 "Authorization": "Bearer " + access,
                 "Content-Type": "application/json", "User-Agent": "antigravity",
             })
@@ -436,6 +490,17 @@ def fetch_quota(data):
             or any(not isinstance(b, dict) for b in g.get("buckets", [])) for g in groups
         ):
             raise QuotaError("额度接口返回格式异常")
+        has_gemini = any("gemini" in (g.get("displayName") or "").lower() for g in groups)
+        if not has_gemini:
+            try:
+                detail = query(QUOTA_BUCKETS_URL)
+            except (error.HTTPError, error.URLError, TimeoutError, OSError, QuotaError, ValueError, TypeError):
+                detail = {}
+            raw_buckets = detail.get("buckets") if isinstance(detail, dict) else None
+            if isinstance(raw_buckets, list):
+                gemini_bucket = _pick_group_bucket(raw_buckets, ("gemini-",))
+                if gemini_bucket:
+                    groups = [{"displayName": "Gemini Models", "buckets": [gemini_bucket]}] + list(groups)
         return {"groups": groups}
     except QuotaError as exc:
         return {"error": str(exc)}
@@ -451,7 +516,7 @@ def format_bucket(bucket):
     if not bucket:
         return "未提供"
     fraction = bucket.get("remainingFraction")
-    if isinstance(fraction, (float, int)) and not isinstance(fraction, bool) and math.isfinite(fraction) and 0 <= fraction <= 1:
+    if _valid_fraction(fraction):
         remaining = fraction * 100
         percentage = f"{quota_bar(fraction)} {remaining:.1f}% 剩余"
         if bucket.get("disabled"):
@@ -514,7 +579,7 @@ def set_current_keyring_token(data: dict):
 def delete_current_keyring_token():
     try:
         keyring.delete_password(SERVICE_NAME, ACTIVE_USERNAME)
-    except Exception:
+    except PasswordDeleteError:
         pass
 
 
@@ -796,8 +861,9 @@ def resolve_token_email(data: dict) -> str:
     if not isinstance(data, dict):
         return "未知邮箱"
 
-    if data.get("email"):
-        return data["email"]
+    email = data.get("id_token_email") or data.get("email")
+    if email:
+        return email
 
     claims = parse_id_token(data.get("id_token", ""))
     if claims.get("email"):
@@ -1079,23 +1145,29 @@ def cmd_switch(args):
     if not require_agy_stopped("切换账号"):
         return
 
-    if cur_summary and cur_summary["email"] == target_email:
-        print(f"{YELLOW}提示: 当前已经在使用账号 [{target_email}] (档案: {selected_name})。{RESET}")
-        return
+    already_active = cur_summary and cur_summary["email"] == target_email
+    if not already_active:
+        # Auto-save current account if unsaved
+        if cur_data and cur_summary:
+            cur_email = cur_summary["email"]
+            if not any(info.get("email") == cur_email for info in meta.values()):
+                print(f"{YELLOW}检测到当前活跃账号 [{cur_email}] 尚未备份，正在自动保存为档案...{RESET}")
+                save_profile(cur_email, cur_email, cur_data)
+        print(f"正在切换到账号: {BOLD}{target_email}{RESET} (档案: {selected_name})...")
 
-    # Auto-save current account if unsaved
-    if cur_data and cur_summary:
-        cur_email = cur_summary["email"]
-        if not any(info.get("email") == cur_email for info in meta.values()):
-            print(f"{YELLOW}检测到当前活跃账号 [{cur_email}] 尚未备份，正在自动保存为档案...{RESET}")
-            save_profile(cur_email, cur_email, cur_data)
-
-    print(f"正在切换到账号: {BOLD}{target_email}{RESET} (档案: {selected_name})...")
-    set_current_keyring_token(payload)
+    try:
+        # Repair stale mirrors on retry while keeping the active account's refreshed token.
+        set_current_keyring_token(cur_data if already_active else payload)
+    except Exception as exc:
+        print(f"{RED}错误: 无法写入活跃凭据: {exc}{RESET}")
+        return 1
     written = get_token_summary(get_current_keyring_token())
     if not written or written["email"] != target_email:
         actual_email = written["email"] if written else "未检测到凭据"
         print(f"{RED}错误: 写入后校验失败，当前凭据为 [{actual_email}]，并非目标账号。{RESET}")
+        return 1
+    if already_active:
+        print(f"{YELLOW}提示: 当前已经在使用账号 [{target_email}] (档案: {selected_name})。{RESET}")
         return
     print(f"{GREEN}✓ 成功切换到账号 [{target_email}]！{RESET}")
     print(f"{DIM}提示: 下次启动 `agy` 或开启新任务时将自动使用此账号。若 IDE 正在运行，重载窗口即可生效。{RESET}")
@@ -1147,7 +1219,11 @@ def cmd_add(args):
         print("\n操作已取消。")
         return
 
-    delete_current_keyring_token()
+    try:
+        delete_current_keyring_token()
+    except Exception as exc:
+        print(f"{RED}错误: 无法清除活跃凭据: {exc}{RESET}")
+        return 1
     print(f"{YELLOW}已清除活跃登录态。正在启动 agy 触发登录流程...{RESET}\n")
 
     try:
@@ -1346,6 +1422,7 @@ def cmd_doctor(args):
 
 def main():
     # Automatically install adaptive keyring
+    configure_linux_session_bus()
     try:
         keyring.set_keyring(AdaptiveKeyring())
     except Exception:
@@ -1423,10 +1500,10 @@ def main():
 
     args = parser.parse_args()
     if hasattr(args, "func"):
-        args.func(args)
+        return args.func(args)
     else:
         parser.print_help()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

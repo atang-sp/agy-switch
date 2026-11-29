@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.3.1 - 2026-11-29
+
+- **Gemini Quota Fallback**: Supplement `retrieveUserQuotaSummary` with `retrieveUserQuota` on `daily-cloudcode-pa.googleapis.com` when the summary response omits the `Gemini Models` group, restoring live Gemini 5h remaining quota and reset time display.
+- **Linux Keyring & Binary Discovery**: Auto-configure `DBUS_SESSION_BUS_ADDRESS` when missing on Linux, update native SecretService items cleanly while removing legacy duplicates, and prioritize the installed `agy` binary over older launcher targets.
+
 ## v0.3.0 - 2026-10-09
 
 - **Adaptive Keyring Backend**: Auto-detect Linux D-Bus session and bridge SecretService keyring with owner-only local file storage. Transparent fallback on headless or legacy WSL environments.

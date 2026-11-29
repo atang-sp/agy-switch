@@ -1,5 +1,6 @@
 import argparse
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -58,6 +59,47 @@ class AdaptiveEnvironmentTests(unittest.TestCase):
                 self.assertEqual(backend.get_password("gemini-accounts", "user@example.com"), '{"profile": 1}')
                 backend.delete_password("gemini-accounts", "user@example.com")
                 self.assertIsNone(backend.get_password("gemini-accounts", "user@example.com"))
+
+    def test_switch_updates_native_secretservice_item_and_removes_legacy_duplicate(self):
+        from keyring.backends.SecretService import Keyring
+
+        current = {"email": "current@example.com"}
+        target = {"email": "target@example.com"}
+        attributes = {"service": app.SERVICE_NAME, "username": app.ACTIVE_USERNAME}
+        native = MagicMock(item_path="/native")
+        legacy = MagicMock(item_path="/legacy")
+        native.get_secret.return_value = json.dumps(current).encode()
+        legacy.get_secret.return_value = json.dumps(target).encode()
+        items = [native, legacy]
+        legacy.delete.side_effect = lambda: items.remove(legacy)
+        collection = MagicMock()
+        collection.search_items.side_effect = lambda query: iter(items)
+
+        def create_item(label, attributes_to_write, password, replace):
+            item = native if attributes_to_write == attributes else legacy
+            item.get_secret.return_value = password.encode()
+            return item
+
+        collection.create_item.side_effect = create_item
+        backend = app.AdaptiveKeyring(env={"has_secretservice": True})
+        meta = {"current": {"email": current["email"]}, "target": {"email": target["email"]}}
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(Keyring, "get_preferred_collection", return_value=collection), \
+             patch.object(Keyring, "unlock"), \
+             patch.object(app, "ACTIVE_TOKEN_FILE", Path(temp) / "active"), \
+             patch.object(app, "STANDALONE_TOKEN_FILE", Path(temp) / "standalone"), \
+             patch.object(app, "load_meta", return_value=meta), \
+             patch.object(app, "get_profile_payload", return_value=target), \
+             patch.object(app, "find_running_agy_processes", return_value=[]), \
+             patch.object(app.keyring, "get_password", backend.get_password), \
+             patch.object(app.keyring, "set_password", backend.set_password), \
+             patch("sys.stdout", new_callable=io.StringIO) as output:
+            app.cmd_switch(argparse.Namespace(target="target", global_switch=True))
+            self.assertIn("成功切换", output.getvalue())
+            self.assertEqual(json.loads(native.get_secret()), target)
+            self.assertEqual(items, [native])
+            for path in (app.ACTIVE_TOKEN_FILE, app.STANDALONE_TOKEN_FILE):
+                self.assertEqual(json.loads(path.read_text()), target)
 
     def test_cmd_doctor_runs_and_prints_info(self):
         output = io.StringIO()
